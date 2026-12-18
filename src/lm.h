@@ -270,6 +270,49 @@ static struct ggml_tensor * lm_inject(struct ggml_context * ctx,
     return ggml_add(ctx, kept, write);
 }
 
+// The visits of the layers with the loop boundary: embeddings [H, X] -> hidden [H, X] before
+// the final norm. initial: the initial loop state of each column [H, X]. slots: the cache
+// slot of each visit, or NULL for a whole sequence without cache.
+static struct ggml_tensor * lm_layers(struct ggml_context * ctx,
+                                      const LM *            m,
+                                      struct ggml_tensor *  x,
+                                      struct ggml_tensor *  initial,
+                                      const Qwen35Run &     r,
+                                      const Qwen35Slot *    slots) {
+    struct ggml_tensor * write = NULL;
+    for (size_t visit = 0; visit < m->layout.size(); visit++) {
+        // the loop boundary opens every visit of the core
+        if (m->layout[visit] == m->prelude) {
+            if (!write) {
+                write = ggml_mul(ctx, ggml_mul_mat(ctx, m->loop_proj, x), m->loop_scale);
+                x     = initial;
+            }
+            x = lm_inject(ctx, m, x, write);
+        }
+        x = qwen35_layer(ctx, m->tower, m->layout[visit], x, r, slots ? &slots[visit] : NULL);
+    }
+    return x;
+}
+
+// Initial loop state of the positions up to `positions`: the generator fills whole rows,
+// by blocks
+static void lm_initial_rows(LM * m, int positions) {
+    const int H = m->tower.cfg.hidden_size;
+    while (m->initial_state.size() < (size_t) positions * H) {
+        const size_t row = m->initial_state.size();
+        m->initial_state.resize(row + H);
+        for (int i = 0; i < H; i++) {
+            m->initial_state[row + i] = torch_cpu_uniform(m->initial_engine);
+        }
+        for (int i = 0; i < H; i += LM_NORMAL_BLOCK) {
+            torch_cpu_normal_fill_16(m->initial_state.data() + row + i);
+        }
+        for (int i = 0; i < H; i++) {
+            m->initial_state[row + i] /= sqrtf((float) H);
+        }
+    }
+}
+
 // T tokens of N sequences -> logits [rows, N] of their last tokens over the head rows
 // [row0, row0 + rows). Fills the inputs of g.
 static void lm_build_graph(struct ggml_context * ctx,
@@ -293,19 +336,8 @@ static void lm_build_graph(struct ggml_context * ctx,
     r.kv_rows   = g->kv_rows;
     r.gf        = g->gf;
 
-    struct ggml_tensor * x     = ggml_get_rows(ctx, m->embed, g->tokens);
-    struct ggml_tensor * write = NULL;
-    for (size_t visit = 0; visit < m->layout.size(); visit++) {
-        // the loop boundary opens every visit of the core
-        if (m->layout[visit] == m->prelude) {
-            if (!write) {
-                write = ggml_mul(ctx, ggml_mul_mat(ctx, m->loop_proj, x), m->loop_scale);
-                x     = g->initial;
-            }
-            x = lm_inject(ctx, m, x, write);
-        }
-        x = qwen35_layer(ctx, m->tower, m->layout[visit], x, r, &cache->slots[visit]);
-    }
+    struct ggml_tensor * x =
+        lm_layers(ctx, m, ggml_get_rows(ctx, m->embed, g->tokens), g->initial, r, cache->slots.data());
     x = qwen35_norm(ctx, x, m->tower.norm, m->tower.cfg.rms_norm_eps);
 
     // last token of each sequence, then the window of the head
@@ -365,20 +397,7 @@ lm_eval(LM * m, LMCache * cache, const int32_t * ids, int T, int N, int set0, in
                 n_kv, rows);
     }
 
-    // initial loop state up to the last position: the generator fills whole rows, by blocks
-    while (m->initial_state.size() < (size_t) longest * H) {
-        const size_t row = m->initial_state.size();
-        m->initial_state.resize(row + H);
-        for (int i = 0; i < H; i++) {
-            m->initial_state[row + i] = torch_cpu_uniform(m->initial_engine);
-        }
-        for (int i = 0; i < H; i += LM_NORMAL_BLOCK) {
-            torch_cpu_normal_fill_16(m->initial_state.data() + row + i);
-        }
-        for (int i = 0; i < H; i++) {
-            m->initial_state[row + i] /= sqrtf((float) H);
-        }
-    }
+    lm_initial_rows(m, longest);
 
     // token t of sequence s is column t + T*s: its position, its cache row, the keys it may read
     for (int s = 0; s < N; s++) {

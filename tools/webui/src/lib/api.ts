@@ -13,13 +13,21 @@ async function submitJob(url: string, init: RequestInit): Promise<string> {
 }
 
 // POST /synth: submit the full pipeline request, returns job ID.
-// format fills output_format so the UI selector drives the encoding.
-export function synthSubmit(req: AceRequest, format: string): Promise<string> {
-	return submitJob('synth', {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ ...req, output_format: format })
-	});
+// format fills output_format so the UI selector drives the encoding. A
+// retake sends the latents of its source beside the request (multipart).
+export function synthSubmit(req: AceRequest, format: string, srcLatents?: Blob): Promise<string> {
+	const body = JSON.stringify({ ...req, output_format: format });
+	if (!srcLatents) {
+		return submitJob('synth', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body
+		});
+	}
+	const form = new FormData();
+	form.append('request', new Blob([body], { type: 'application/json' }), 'request.json');
+	form.append('src_latents', srcLatents, 'src.vae');
+	return submitJob('synth', { method: 'POST', body: form });
 }
 
 // POST /transcribe (multipart): submit a recording, returns job ID. The
@@ -35,6 +43,23 @@ export function transcribeSubmit(audio: Blob, melodyOnly: boolean): Promise<stri
 
 // GET /job?id=X&result=1: fetch a transcribe result, the score it heard.
 export async function jobResultTranscribe(id: string): Promise<{ abc: string }> {
+	const res = await fetch(`job?id=${encodeURIComponent(id)}&result=1`);
+	if (!res.ok) throw new Error(`${res.status} Result not ready`);
+	return res.json();
+}
+
+// POST /tokenize (multipart): the music codes of latents, read under the
+// caption and the lyrics, returns job ID
+export function tokenizeSubmit(latents: Blob, caption: string, lyrics: string): Promise<string> {
+	const form = new FormData();
+	form.append('src_latents', latents, 'src.vae');
+	if (caption) form.append('caption', caption);
+	if (lyrics) form.append('lyrics', lyrics);
+	return submitJob('tokenize', { method: 'POST', body: form });
+}
+
+// GET /job?id=X&result=1 of a tokenize: the codes it heard (CSV)
+export async function jobResultTokenize(id: string): Promise<{ codes: string }> {
 	const res = await fetch(`job?id=${encodeURIComponent(id)}&result=1`);
 	if (!res.ok) throw new Error(`${res.status} Result not ready`);
 	return res.json();

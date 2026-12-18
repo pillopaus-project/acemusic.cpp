@@ -10,6 +10,7 @@
 		Type,
 		TriangleAlert,
 		Music,
+		AudioWaveform,
 		Cpu
 	} from '@lucide/svelte';
 	import { app, setRequest, toast } from '../lib/state.svelte.js';
@@ -18,7 +19,9 @@
 		pollJob,
 		jobResultTranscribe,
 		vaeEncode,
-		jobResultLatents
+		jobResultLatents,
+		tokenizeSubmit,
+		jobResultTokenize
 	} from '../lib/api.js';
 	import { deleteSong, putSong } from '../lib/db.js';
 	import type { Song } from '../lib/types.js';
@@ -31,6 +34,39 @@
 	let playing = $state(false);
 	let time = $state(0);
 	let dur = $state(0);
+	let rangeStart = $state(0);
+	let rangeEnd = $state(0);
+
+	let isSrc = $derived(app.srcSongId === song.id);
+
+	// the source of a continuation: one card at a time, its section staying
+	// in the request
+	function toggleSrc() {
+		app.srcSongId = isSrc ? null : (song.id ?? null);
+	}
+
+	// waveform drag to the request
+	$effect(() => {
+		if (isSrc && rangeEnd > rangeStart) {
+			app.request.source_start = Math.round(rangeStart * 100) / 100;
+			app.request.source_end = Math.round(rangeEnd * 100) / 100;
+		}
+	});
+
+	// request to waveform visual (field input, a loaded request)
+	$effect(() => {
+		if (isSrc) {
+			const rs = Number(app.request.source_start ?? 0);
+			const re = Number(app.request.source_end ?? -1);
+			if (re > rs) {
+				rangeStart = rs;
+				rangeEnd = re;
+			} else {
+				rangeStart = 0;
+				rangeEnd = 0;
+			}
+		}
+	});
 	function toggle() {
 		playing = !playing;
 	}
@@ -79,6 +115,27 @@
 		}
 	}
 
+	// Tokenize audio: the music codes the language model hears in the
+	// latents of the card, under the caption and the lyrics of the form, land
+	// in the Music codes of the form, replacing what is there: a card keeps
+	// the codes of its own generation in its request
+	async function tokenize() {
+		if (!song.latents) return;
+		try {
+			const jobId = await tokenizeSubmit(
+				song.latents,
+				app.request.caption ?? '',
+				app.request.lyrics ?? ''
+			);
+			await pollJob(jobId);
+			const result = await jobResultTokenize(jobId);
+			app.request.music_tokens = result.codes;
+			toast('Tokenized into the music codes: ' + song.name, 4000, true);
+		} catch (e) {
+			toast('Tokenization failed: ' + (e instanceof Error ? e.message : String(e)));
+		}
+	}
+
 	let confirmDeleteOpen = $state(false);
 	let confirmDeleteNonFavOpen = $state(false);
 	let renameOpen = $state(false);
@@ -105,6 +162,7 @@
 
 	async function doRemove() {
 		if (song.id == null) return;
+		if (app.srcSongId === song.id) app.srcSongId = null;
 		await deleteSong(song.id);
 		const idx = app.songs.findIndex((s) => s.id === song.id);
 		if (idx >= 0) app.songs.splice(idx, 1);
@@ -181,6 +239,15 @@
 			disabled: !song.latents
 		},
 		{
+			icon: AudioWaveform,
+			label: 'Tokenize audio',
+			onSelect: tokenize,
+			disabled: !app.props?.tokenizer || !song.latents,
+			title: !song.latents
+				? 'Compute VAE latents first'
+				: 'Music codes of the card into the form, read under its caption and lyrics'
+		},
+		{
 			icon: Music,
 			label: 'Transcribe score',
 			onSelect: () => transcribe(false),
@@ -224,13 +291,35 @@
 			</button>
 		{/if}
 	</div>
-	<Waveform {song} bind:playing bind:time bind:dur />
+	<Waveform
+		{song}
+		bind:playing
+		bind:time
+		bind:dur
+		selectable={isSrc}
+		bind:rangeStart
+		bind:rangeEnd
+	/>
 	<div class="card-footer">
 		<span class="format-badge">{song.format.toUpperCase()}</span>
 		{#if song.latents}
 			<span class="format-badge">VAE</span>
 		{/if}
 		<span class="timecode">{fmtPos(time)} / {fmtDur(dur)}</span>
+		<div class="card-actions">
+			<label class="icon-btn"
+				><input
+					type="checkbox"
+					class="ref-check"
+					checked={isSrc}
+					disabled={!song.latents && !isSrc}
+					onchange={toggleSrc}
+					title={song.latents
+						? 'Source of a continuation: the range of its waveform opens the next song, with the music codes of the form'
+						: 'Compute VAE latents first'}
+				/> Src audio</label
+			>
+		</div>
 	</div>
 </div>
 
@@ -290,6 +379,17 @@
 		color: var(--fg);
 		white-space: nowrap;
 		flex: 1;
+	}
+	.card-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.2rem;
+		flex-shrink: 0;
+		font-size: 0.8rem;
+	}
+	.ref-check {
+		cursor: pointer;
+		accent-color: var(--focus);
 	}
 	.icon-btn {
 		background: none;

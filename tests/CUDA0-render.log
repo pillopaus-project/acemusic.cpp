@@ -16,25 +16,44 @@ load_backend: loaded CPU backend from /mnt/workspace/git/acemusic.cpp/build/libg
 [AudioDecoder] Loaded: 8 blocks, upsample=1920x, F32 activations
 [DiT] Encoded: 69 tokens, 998 nodes, 125 ms
 [DiT] Encoded: 37 tokens, 998 nodes, 4 ms
-[Render] Conditions: prompt 69 tokens, lyric 37 tokens, 139 ms
+[Render] Conditions: prompt 69 tokens, lyric 37 tokens, 129 ms
 [DiT] Graph: 1127 nodes, S=876 (P=69, L=37, T=768)
-[DiT] Generated: T=768, 16 evaluations, 382 ms
-[AudioDecoder] Graph: 433 nodes, T_latent=128
-[AudioDecoder] Decoded: T_latent=768 -> T_audio=1474560 (30.72s @ 48000 Hz), 839 ms
-[Render] Window: frames 0 to 768, 1224 ms
-[DiT] Generated: T=768, 16 evaluations, 228 ms
-[AudioDecoder] Decoded: T_latent=768 -> T_audio=1474560 (30.72s @ 48000 Hz), 729 ms
-[Render] Window: frames 512 to 1280, 960 ms
+[DiT] Generated: T=768, 16 evaluations, 358 ms
+[Render] Window: frames 0 to 768, 358 ms
+[DiT] Generated: T=768, 16 evaluations, 227 ms
+[Render] Window: frames 512 to 1280, 227 ms
 [DiT] Graph: 1127 nodes, S=484 (P=69, L=37, T=376)
-[DiT] Generated: T=376, 16 evaluations, 161 ms
-[AudioDecoder] Decoded: T_latent=376 -> T_audio=721920 (15.04s @ 48000 Hz), 365 ms
-[Render] Window: frames 1024 to 1400, last, 529 ms
+[DiT] Generated: T=376, 16 evaluations, 160 ms
+[Render] Window: frames 1024 to 1400, last, 160 ms
+[AudioDecoder] Graph: 417 nodes, T_latent=128
+[AudioDecoder] Decoded: T_latent=768 -> T_audio=1474560 (30.72s @ 48000 Hz), 756 ms
+[Render] Audio: frames 0 to 768, 758 ms
+[AudioDecoder] Decoded: T_latent=768 -> T_audio=1474560 (30.72s @ 48000 Hz), 658 ms
+[Render] Audio: frames 512 to 1280, 661 ms
+[AudioDecoder] Decoded: T_latent=376 -> T_audio=721920 (15.04s @ 48000 Hz), 329 ms
+[Render] Audio: frames 1024 to 1400, 332 ms
 [DiT] Graph: 1127 nodes, S=410 (P=69, L=37, T=302)
 [DiT] Generated: T=301, 16 evaluations, 133 ms
-[AudioDecoder] Decoded: T_latent=301 -> T_audio=577920 (12.04s @ 48000 Hz), 274 ms
-[Render] Song: 301 frames whole, 407 ms
-[Parity] render-windows-latent: cos 0.999996 rel rms 2.739e-03 max abs 4.185e-02 OK
+[Render] Song: 301 frames whole, 133 ms
+[AudioDecoder] Decoded: T_latent=301 -> T_audio=577920 (12.04s @ 48000 Hz), 247 ms
+[Render] Audio: frames 0 to 301, 248 ms
+[DiT] Graph: 1127 nodes, S=876 (P=69, L=37, T=768)
+[DiT] Generated: T=768, 16 evaluations, 229 ms
+[Render] Window: frames 344 to 1112, 229 ms
+[DiT] Graph: 1127 nodes, S=552 (P=69, L=37, T=444)
+[DiT] Generated: T=444, 16 evaluations, 157 ms
+[Render] Window: frames 856 to 1300, last, 157 ms
+[AudioDecoder] Decoded: T_latent=856 -> T_audio=1643520 (34.24s @ 48000 Hz), 741 ms
+[Render] Audio: frames 0 to 856, 743 ms
+[AudioDecoder] Decoded: T_latent=768 -> T_audio=1474560 (30.72s @ 48000 Hz), 659 ms
+[Render] Audio: frames 344 to 1112, 661 ms
+[AudioDecoder] Decoded: T_latent=444 -> T_audio=852480 (17.76s @ 48000 Hz), 412 ms
+[Render] Audio: frames 856 to 1300, 414 ms
+[Parity] render-windows-latent: cos 0.999996 rel rms 2.739e-03 max abs 4.184e-02 OK
 [Parity] render-windows-audio: cos 0.999904 rel rms 1.389e-02 max abs 1.214e-01 OK
 [Parity] render-windows-seams: cos 0.999957 rel rms 9.234e-03 max abs 2.000e-02 OK
 [Parity] render-whole-latent: cos 0.999997 rel rms 2.446e-03 max abs 1.454e-02 OK
 [Parity] render-whole-audio: cos 0.999999 rel rms 1.450e-03 max abs 3.898e-03 OK
+[Parity] render-retake-latent: cos 0.999997 rel rms 2.644e-03 max abs 4.590e-02 OK
+[Parity] render-retake-audio: cos 0.999926 rel rms 1.216e-02 max abs 3.450e-02 OK
+[Parity] render-retake-seam: cos 0.999932 rel rms 1.166e-02 max abs 2.137e-02 OK

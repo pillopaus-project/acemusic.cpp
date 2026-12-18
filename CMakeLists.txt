@@ -139,6 +139,11 @@ add_executable(am-transcribe tools/am-transcribe.cpp)
 target_link_libraries(am-transcribe PRIVATE yyjson)
 link_ggml_backends(am-transcribe)
 
+# am-tokenize: audio to music codes (VAE encoder + LM audio tokenizer)
+add_executable(am-tokenize tools/am-tokenize.cpp)
+target_link_libraries(am-tokenize PRIVATE yyjson)
+link_ggml_backends(am-tokenize)
+
 # neural-codec: audio to latents and back (audio encoder + audio decoder)
 add_executable(neural-codec tools/neural-codec.cpp)
 link_ggml_backends(neural-codec)

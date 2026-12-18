@@ -30,6 +30,11 @@ export interface AceRequest {
 	lm_batch_size?: number;
 	synth_batch_size?: number;
 	music_tokens?: string;
+	// continuation: the codes of the Src audio card, filled at submit, and
+	// the section of it in seconds that opens the song, -1 its end
+	source_tokens?: string;
+	source_start?: number;
+	source_end?: number;
 	plan_sampling: AceSampling;
 	abc_sampling: AceSampling;
 	music_sampling: AceSampling;
@@ -48,6 +53,9 @@ export interface AceProps {
 	// whether the server was given a VAE encoder, which turns audio into
 	// latents on /vae
 	encoder: boolean;
+	// whether the server was given an LM audio tokenizer, which serves
+	// /tokenize: latents to music codes
+	tokenizer: boolean;
 	sample_rate: number;
 	frame_rate: number;
 	context: number;

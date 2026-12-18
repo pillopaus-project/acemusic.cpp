@@ -13,4 +13,5 @@ set -eu
     --dit models/ACE-Music-V1-Flash-dit-Q8_0.gguf \
     --decoder models/ACE-Music-V1-Flash-decoder-F32.gguf \
     --encoder models/ACE-Music-V1-Flash-encoder-BF16.gguf \
+    --tokenizer models/ACE-Music-V1-Flash-tokenizer-F32.gguf \
     --transcriber models/SheetSage2-Q8_0.gguf

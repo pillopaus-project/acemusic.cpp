@@ -43,6 +43,8 @@ export const FIELDS: readonly FieldDef[] = [
 	{ key: 'redo', section: 'post', type: 'num' },
 	{ key: 'synth_batch_size', section: 'post', type: 'num' },
 	{ key: 'seed', section: 'post', type: 'num' },
+	{ key: 'source_start', section: 'post', type: 'num' },
+	{ key: 'source_end', section: 'post', type: 'num' },
 	{ key: 'mp3_bitrate', section: 'post', type: 'num' }
 ];
 

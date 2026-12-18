@@ -1,0 +1,41 @@
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device of the inputs. This is correct but much slower.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is either not installed or doesn't support the device of the inputs. This is correct but much slower.
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 97309 MiB):
+  Device 0: NVIDIA RTX PRO 6000 Blackwell Workstation Edition, compute capability 12.0, VMM: yes, VRAM: 97309 MiB
+load_backend: loaded CUDA backend from /mnt/workspace/git/acemusic.cpp/build/libggml-cuda.so
+load_backend: loaded Vulkan backend from /mnt/workspace/git/acemusic.cpp/build/libggml-vulkan.so
+load_backend: loaded CPU backend from /mnt/workspace/git/acemusic.cpp/build/libggml-cpu-zen4.so
+[BPE] Loaded from GGUF: 280845 vocab (32801 added), 247587 merges
+[GGUF] ../models/ACE-Music-V1-Flash-lm-BF16.gguf: 323 tensors, data at offset 11647648
+[Load] LM backend: Vulkan0 (CPU threads: 16)
+[WeightCtx] Loaded 324 tensors, 3726.4 MB into backend
+[LM] Loaded: 24L H=2048, layers 8-15 visited 2 times, vocab 280845, F32 activations
+[GGUF] ../models/ACE-Music-V1-Flash-tokenizer-F32.gguf: 309 tensors, data at offset 20608
+[Load] AudioTokenizer backend: Vulkan0 (shared)
+[WeightCtx] Loaded 309 tensors, 271.5 MB into backend
+[AudioTokenizer] Loaded: 150 adapters on 24 layers, LoRA scale 1, windows of 5000 every 4000
+[AudioTokenizer] Window: frames 0 to 300, 682 tokens, 5151 ms
+[AudioTokenizer] Tokenized: 300 frames (12.00 s), 1 windows, 5151 ms
+[Test-Tokenizer] Wrote 300 codes to tmp/codes.bin
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 97309 MiB):
+  Device 0: NVIDIA RTX PRO 6000 Blackwell Workstation Edition, compute capability 12.0, VMM: yes, VRAM: 97309 MiB
+load_backend: loaded CUDA backend from /mnt/workspace/git/acemusic.cpp/build/libggml-cuda.so
+load_backend: loaded Vulkan backend from /mnt/workspace/git/acemusic.cpp/build/libggml-vulkan.so
+load_backend: loaded CPU backend from /mnt/workspace/git/acemusic.cpp/build/libggml-cpu-zen4.so
+[BPE] Loaded from GGUF: 280845 vocab (32801 added), 247587 merges
+[GGUF] ../models/ACE-Music-V1-Flash-lm-BF16.gguf: 323 tensors, data at offset 11647648
+[Load] LM backend: Vulkan0 (CPU threads: 16)
+[WeightCtx] Loaded 324 tensors, 3726.4 MB into backend
+[LM] Loaded: 24L H=2048, layers 8-15 visited 2 times, vocab 280845, F32 activations
+[GGUF] ../models/ACE-Music-V1-Flash-tokenizer-F32.gguf: 309 tensors, data at offset 20608
+[Load] AudioTokenizer backend: Vulkan0 (shared)
+[WeightCtx] Loaded 309 tensors, 271.5 MB into backend
+[AudioTokenizer] Loaded: 150 adapters on 24 layers, LoRA scale 1, windows of 5000 every 4000
+[AudioTokenizer] Window: frames 0 to 120, 322 tokens, 1824 ms
+[AudioTokenizer] Window: frames 80 to 200, 322 tokens, 1892 ms
+[AudioTokenizer] Window: frames 160 to 280, 322 tokens, 1962 ms
+[AudioTokenizer] Window: frames 180 to 300, 322 tokens, 2030 ms
+[AudioTokenizer] Tokenized: 300 frames (12.00 s), 4 windows, 2033 ms
+[Test-Tokenizer] Wrote 300 codes to tmp/codes.bin
+[Parity] tokenizer: 300 frames, codes match 0.9900 OK
+[Parity] tokenizer-tiled: 300 frames, codes match 0.9900 OK

@@ -30,6 +30,14 @@
 #                                    without its closed loop refiner, with
 #                                    its config values and the window of its
 #                                    reference tiling)
+#   ACE-Music-V1-Flash/tokenizer/ -> ACE-Music-V1-Flash-tokenizer-F32.gguf
+#                                   (the LM audio tokenizer of
+#                                    HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer,
+#                                    ACE Music v1 Flash Community License:
+#                                    the LoRA of the language model and the
+#                                    projector of the VAE latents as shipped,
+#                                    with its LoRA scale and the windows of
+#                                    its reference tokenize)
 #   MERT-v2-FullSong/ -> MERT-v2-FullSong-F32.gguf
 #                                   (the audio encoder: mel frontend tables,
 #                                    ConvNeXt subsampling and conformer layers,
@@ -58,6 +66,7 @@ COMPONENTS = {
     "dit":         "ACE-Music-V1-Flash/dit",
     "lm":          "ACE-Music-V1-Flash/lm",
     "encoder":     "ACE-Music-V1-Flash/encoder",
+    "tokenizer":   "ACE-Music-V1-Flash/tokenizer",
     "mert":        "MERT-v2-FullSong",
     "transcriber": "SheetSage2",
 }
@@ -172,6 +181,45 @@ def convert_encoder():
     w.write_tensors_to_file()
     w.close()
     log("encoder", "wrote %s (%.1f MB)" % (out_path, os.path.getsize(out_path) / 1e6))
+
+def convert_tokenizer():
+    """ACE-Music-V1-Flash/tokenizer/ -> ACE-Music-V1-Flash-tokenizer-F32.gguf"""
+    model_dir = os.path.join(CHECKPOINT_DIR, COMPONENTS["tokenizer"])
+    out_path = os.path.join(OUTPUT_DIR, "ACE-Music-V1-Flash-tokenizer-F32.gguf")
+    lora = os.path.join(model_dir, "flash-audiotok-lm-lora.safetensors")
+    projector = os.path.join(model_dir, "flash-audiotok-lm-projector.safetensors")
+    with open(lora, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        meta = json.loads(f.read(n))["__metadata__"]
+
+    w = gguf.GGUFWriter(out_path, arch="acemusic-tokenizer")
+    w.add_name("ACE Music V1 Flash LM audio tokenizer (HoppouAI)")
+    # flash_tokenize.py: the LoRA scales alpha / rank, the language model loops its
+    # core twice, windows of 5000 frames every 4000, a frame within 400 of the edge of a
+    # window weighs its distance to the edge
+    w.add_float32("acemusic-tokenizer.lora_scale", float(meta["alpha"]) / float(meta["rank"]))
+    w.add_uint32("acemusic-tokenizer.loop_depth", int(meta["loop_depth"]))
+    w.add_uint32("acemusic-tokenizer.window_frames", 5000)
+    w.add_uint32("acemusic-tokenizer.stride_frames", 4000)
+    w.add_uint32("acemusic-tokenizer.edge_frames", 400)
+    for path, prefix in ((lora, "lora."), (projector, "projector.")):
+        header, start = read_sf_header(path)
+        with open(path, "rb") as f:
+            for name in sorted(header):
+                t = header[name]
+                if t["dtype"] != "F32":
+                    raise SystemExit("unexpected dtype %s for %s" % (t["dtype"], name))
+                f.seek(start + t["data_offsets"][0])
+                raw = f.read(t["data_offsets"][1] - t["data_offsets"][0])
+                w.add_tensor(prefix + name, np.frombuffer(raw, dtype=np.float32).reshape(t["shape"]),
+                             raw_dtype=gguf.GGMLQuantizationType.F32)
+        log("tokenizer", "%s: %d tensors" % (os.path.basename(path), len(header)))
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    log("tokenizer", "wrote %s (%.1f MB)" % (out_path, os.path.getsize(out_path) / 1e6))
 
 def add_bpe(w, tokenizer_json, tag):
     """tokenizer.json -> token list, token types, merge list and pre-tokenizer name for bpe.h.
@@ -391,6 +439,9 @@ def convert(component):
     if component == "encoder":
         convert_encoder()
         return
+    if component == "tokenizer":
+        convert_tokenizer()
+        return
     if component == "mert":
         convert_mert()
         return
@@ -405,7 +456,8 @@ def main():
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    native = {"decoder": "F32", "dit": "BF16", "lm": "BF16", "encoder": "BF16", "mert": "F32", "transcriber": "F32"}
+    native = {"decoder": "F32", "dit": "BF16", "lm": "BF16", "encoder": "BF16", "tokenizer": "F32", "mert": "F32",
+              "transcriber": "F32"}
     converted = 0
     for comp in COMPONENTS:
         output_path = os.path.join(OUTPUT_DIR, "%s-%s.gguf" % (COMPONENTS[comp].replace("/", "-"), native[comp]))

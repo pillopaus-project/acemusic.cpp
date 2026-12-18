@@ -23,6 +23,7 @@ https://huggingface.co/Serveurperso/ACE-Music-V1-Flash-GGUF/tree/main
 | DiT | ACE-Music-V1-Flash-dit-Q8_0.gguf | 3.20 GB |
 | Audio decoder | ACE-Music-V1-Flash-decoder-F32.gguf | 724 MB |
 | VAE encoder (optional) | ACE-Music-V1-Flash-encoder-BF16.gguf | 156 MB |
+| Audio tokenizer (optional) | ACE-Music-V1-Flash-tokenizer-F32.gguf | 285 MB |
 | Audio encoder (optional) | MERT-v2-FullSong-Q8_0.gguf | 902 MB |
 | Transcriber (optional) | SheetSage2-Q8_0.gguf | 106 MB |
 
@@ -32,7 +33,10 @@ audio. The transcriber turns a recording into its score for covers, a head
 on the MERT audio encoder it finds beside it in the same quant; both ship
 in F32 / Q8_0 and load only when used. The VAE encoder turns a recording
 into the latents the audio decoder reads; ACE Music does not publish one,
-this one is a network trained to them by romananderson (see Convert).
+this one is a network trained to them by romananderson (see Convert). The
+audio tokenizer reads those latents with the language model and a LoRA of
+HoppouAI and writes the music codes of a recording, what a continuation
+opens with.
 
 Alternative: `./models.sh` downloads the default set automatically
 (needs `pip install hf`), `./models.sh --all` everything.
@@ -99,6 +103,8 @@ To build the GGUFs locally from the official checkpoints instead, download
 [ACE-Music/ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash),
 for the VAE encoder `ace_spec_encoder_v2` of
 [romananderson/ACE-Music-V1-Flash-utils](https://huggingface.co/romananderson/ACE-Music-V1-Flash-utils),
+for the audio tokenizer the LoRA and the projector of
+[HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer),
 and for the transcriber [m-a-p/SheetSage2](https://huggingface.co/m-a-p/SheetSage2)
 with its base model [m-a-p/MERT-v2-FullSong](https://huggingface.co/m-a-p/MERT-v2-FullSong)
 (both gated, accept their terms and `hf auth login` first), into
@@ -117,6 +123,7 @@ pip install hf gguf numpy py3langid==0.3.0 pretty_midi mir_eval
 | ACE-Music-V1-Flash-dit-BF16.gguf | Flow matching DiT, its two text encoders, the language identification model | 5.89 GB |
 | ACE-Music-V1-Flash-decoder-F32.gguf | Spectral audio decoder | 724 MB |
 | ACE-Music-V1-Flash-encoder-BF16.gguf | VAE encoder, its base pass without the closed loop refiner | 156 MB |
+| ACE-Music-V1-Flash-tokenizer-F32.gguf | LM audio tokenizer: the LoRA of the language model and the projector of the latents | 285 MB |
 | MERT-v2-FullSong-F32.gguf | MERT-v2 audio encoder | 2.53 GB |
 | SheetSage2-F32.gguf | SheetSage2 transcriber head and its MERT LoRA | 229 MB |
 
@@ -142,7 +149,14 @@ Compute VAE latents, with `--encoder`, encodes the audio of a card into
 the latents of the audio decoder, to download as a `.vae` file. Every
 track keeps its replay request, with the plan, the score, the music codes
 and the two seeds: rendering it again with other steps or another mode
-never runs the language model.
+never runs the language model. Tick Src audio on a card that has its VAE
+latents and drag a range on its waveform: the range opens the next song as
+it sounds, with the music codes of the form, and the model goes on from
+there with what the form asks (Source start and Source end in the advanced
+section). Edit prompt puts the codes of a generated song in the form;
+Tokenize audio (with `--tokenizer`) writes there those the language model
+hears in the latents of a card, under the caption and the lyrics of the
+form, replacing what the form held.
 
 ## Pipeline
 
@@ -190,12 +204,31 @@ request file:
 A batch numbers its outputs (`song00.mp3`, song then variation), and every
 track gets its replay request next to it (`song.json`).
 
+A continuation opens a song with a section of a source, as an audio prompt:
+the request carries the music codes of the source (`source_tokens`) and the
+section (`source_start`, `source_end`), and `--source` gives the latents of
+the source (`--latent` of its run, or a `.vae`). The latents of the section
+are kept as they are, the language model writes on from its codes, the first
+window locks up to the 10.24 s before the end of the section, and the audio of
+the source past the section fades into the new part, as the release forks a
+song at a cut. The replay request of a continuation renders it again whole
+from its codes, without its source.
+
 `neural-codec` runs the VAE encoder and the audio decoder alone, audio to
 latents and back:
 
 ```bash
 ./build/neural-codec --encoder models/ACE-Music-V1-Flash-encoder-BF16.gguf --encode -i song.mp3 -o song.vae
 ./build/neural-codec --decoder models/ACE-Music-V1-Flash-decoder-F32.gguf --decode -i song.vae -o song.wav
+```
+
+`am-tokenize` writes the music codes of a recording (CSV), through the VAE
+encoder, or of its latents:
+
+```bash
+./build/am-tokenize --lm models/ACE-Music-V1-Flash-lm-Q8_0.gguf \
+    --tokenizer models/ACE-Music-V1-Flash-tokenizer-F32.gguf \
+    --encoder models/ACE-Music-V1-Flash-encoder-BF16.gguf --audio song.mp3 --out codes.csv
 ```
 
 `.vae` is raw f32, 128 per frame at 25 Hz, the layout the server and the
@@ -225,7 +258,9 @@ Every field is optional but the caption. Unset fields take the defaults
 | `streaming` | `true` | Render in windows, `false` renders the whole song in one pass |
 | `redo` | `16` | Frames a window generates again from the previous one: 12, 16 or 32 |
 | `plan_sampling`, `abc_sampling`, `music_sampling` | release recipes | `temperature`, `top_k`, `top_p`, `repetition_penalty`, `penalty_window` |
-| `music_tokens` | `""` | Music codes (CSV) given with their plan: no language model run |
+| `music_tokens` | `""` | Music codes (CSV): no language model run, the DiT reads the plan, or without one the caption, lyrics and metas |
+| `source_tokens` | `""` | Continuation: the music codes (CSV) of a source, its latents sent beside the request |
+| `source_start`, `source_end` | `0`, `-1` | Continuation: the section of the source in seconds that opens the song, rounded down to even frames, -1 its end |
 | `output_format` | `mp3` | `mp3`, `wav16`, `wav24`, `wav32` |
 | `mp3_bitrate` | `128` | MP3 bitrate in kbps |
 
@@ -244,6 +279,7 @@ Optional:
                          (default: best available)
   --transcriber <gguf>   SheetSage2 GGUF, MERT beside it, enables /transcribe
   --encoder <gguf>       VAE encoder GGUF, enables audio to latents on /vae
+  --tokenizer <gguf>     LM audio tokenizer GGUF, enables /tokenize
   --host <addr>          Listen address (default: 0.0.0.0)
   --port <N>             Listen port (default: 8087)
   --max-batch <N>        Song batch limit (default: 1)
@@ -266,8 +302,9 @@ Debug:
 | `GET /health` | Liveness |
 | `GET /props` | Model paths, rates, batch limit and the request defaults |
 | `GET /logs` | Server log as an SSE stream |
-| `POST /synth` | Submit a request (JSON), returns a job id |
+| `POST /synth` | Submit a request (JSON, or multipart `request` with the `src_latents` of a continuation), returns a job id |
 | `POST /transcribe` | Submit a recording (multipart `audio`, optional `melody_only`), returns a job id |
+| `POST /tokenize` | Submit latents (multipart `src_latents`, optional `caption` and `lyrics`), the result is their music codes |
 | `POST /vae` | Multipart `audio` (with `--encoder`): its latents are the result; or `src_latents` (raw f32, 128 per frame, optional `request` for the output format): track 0 is the audio |
 | `GET /job?id=N` | Job status and, per track, the length in seconds its plan announces, `&result=1` fetches the result |
 | `GET /job?id=N&stream=T` | The audio of track T in the output format, as it renders, then the whole file |
@@ -285,7 +322,8 @@ license (`src/ACE-Music-V1-Flash.LICENSE`). `src/audio-encoder.h` follows
 `ace_spec_encoder_v2.py` of romananderson/ACE-Music-V1-Flash-utils and keeps
 its Apache-2.0 license. The model weights are not part of this repository
 and come with their own license, see above; the VAE encoder weights are
-Apache-2.0.
+Apache-2.0, those of the audio tokenizer under the ACE Music v1 Flash
+Community License.
 
 ## Acknowledgements
 
@@ -295,6 +333,8 @@ ACE Music, whose code is Apache-2.0 (see `src/ACE-Music-V1-Flash.LICENSE`).
 All model weights are theirs, this is just a native backend.
 The VAE encoder is AceSpecEncoderV2 of
 [romananderson/ACE-Music-V1-Flash-utils](https://huggingface.co/romananderson/ACE-Music-V1-Flash-utils).
+The audio tokenizer is the LM Audio Tokenizer of
+[HoppouAI](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer).
 The transcriber is [SheetSage2](https://huggingface.co/m-a-p/SheetSage2) on
 [MERT-v2](https://huggingface.co/m-a-p/MERT-v2-FullSong) by MAP. The language
 identification model is [py3langid](https://github.com/adbar/py3langid)

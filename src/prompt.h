@@ -138,16 +138,20 @@ static std::string text_number(double value) {
     return buf;
 }
 
-// The shortest text that reads back to the same float, as a request writes its numbers
+// The shortest text that reads back to the same float, as a request writes its numbers:
+// 120 as "120", not "1.2e+02", an exponent only for a value no plain text reads back
 static std::string text_float(float value) {
-    char buf[32];
+    char buf[32], plain[32] = "";
     for (int digits = 1; digits <= 9; digits++) {
         snprintf(buf, sizeof(buf), "%.*g", digits, (double) value);
-        if (strtof(buf, NULL) == value) {
-            break;
+        if (strtof(buf, NULL) == value && !plain[0]) {
+            snprintf(plain, sizeof(plain), "%s", buf);
+        }
+        if (strtof(buf, NULL) == value && !strchr(buf, 'e')) {
+            return buf;
         }
     }
-    return buf;
+    return plain[0] ? plain : buf;
 }
 
 // A stripped line made of [tags] only

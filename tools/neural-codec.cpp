@@ -192,7 +192,9 @@ static void print_usage(const char * prog) {
             "  --q8                   Quantize the latent to int8 (encode only)\n"
             "  --q4                   Quantize the latent to 4 bits (encode only)\n"
             "  --format <fmt>         mp3, wav16, wav24 or wav32 (decode, default: wav16)\n"
-            "  --bitrate <kbps>       MP3 bitrate (default: 128)\n",
+            "  --bitrate <kbps>       MP3 bitrate (default: 128)\n"
+            "  --vae-chunk <N>        Latent frames per tile of the audio decoder\n"
+            "                         (decode, default: -1, those of the model)\n",
             prog, prog);
 }
 
@@ -218,6 +220,7 @@ int main(int argc, char ** argv) {
     int          mode         = -1;  // 0 encode, 1 decode
     int          quant        = 0;   // 0 f32, 8 q8, 4 q4
     int          bitrate      = 128;
+    int          vae_chunk    = -1;
 
     for (int i = 1; i < argc; i++) {
         bool last = i + 1 >= argc;
@@ -235,6 +238,8 @@ int main(int argc, char ** argv) {
             format = argv[++i];
         } else if (!strcmp(argv[i], "--bitrate") && !last) {
             bitrate = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--vae-chunk") && !last) {
+            vae_chunk = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--encode")) {
             mode = 0;
         } else if (!strcmp(argv[i], "--decode")) {
@@ -317,6 +322,12 @@ int main(int argc, char ** argv) {
 
     AudioDecoder dec = {};
     if (!audio_decoder_load(&dec, decoder_path)) {
+        return 1;
+    }
+    dec.chunk = vae_chunk < 0 ? dec.chunk : vae_chunk;
+    if (dec.overlap >= dec.chunk) {
+        fprintf(stderr, "[Codec] FATAL: --vae-chunk %d must exceed the overlap of %d frames\n", dec.chunk, dec.overlap);
+        audio_decoder_free(&dec);
         return 1;
     }
     std::vector<float> audio((size_t) 2 * T_latent * dec.samples_per_latent);

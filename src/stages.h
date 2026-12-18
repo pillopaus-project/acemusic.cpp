@@ -25,19 +25,21 @@ static const int64_t LM_PLAN_SEED_STRIDE  = 1000003;  // between the seeds of tw
 static const int64_t LM_MUSIC_SEED_OFFSET = 1;        // from the seed of a song to that of its codes
 
 struct LMJob {
-    std::string caption, lyrics;
-    bool        abc;    // write a score
-    bool        music;  // write the music codes
+    std::string      caption, lyrics;
+    bool             abc;    // write a score
+    bool             music;  // write the music codes
     // A plan that stands where the model would write its own, <think> to </think>, empty: none
-    std::string plan;
+    std::string      plan;
     // A score that stands where the model would write its own, empty: none
-    std::string score;
+    std::string      score;
     // Plan values the model has to write, empty: its own
-    std::string bpm, keyscale, timesignature;
-    double      duration;      // seconds, 0: the length the plan chooses
-    double      max_duration;  // seconds, the longest song
-    int64_t     seed;          // song i draws from seed + i
-    LMSampling  sampling[3];   // indexed by LMStage
+    std::string      bpm, keyscale, timesignature;
+    double           duration;      // seconds, 0: the length the plan chooses
+    double           max_duration;  // seconds, the longest song
+    int64_t          seed;          // song i draws from seed + i
+    LMSampling       sampling[3];   // indexed by LMStage
+    // Music codes every song opens with, the music stage writing on from them
+    std::vector<int> codes;
 };
 
 struct LMSong {
@@ -283,6 +285,9 @@ static bool lm_run_stages(LM *                  lm,
             } else if (state.stage != LM_STAGE_DONE) {
                 state.prefix = lm_chat_ids(tok, t, user, abc, written);
                 state.ids.clear();
+                for (int code : state.stage == LM_STAGE_MUSIC ? job.codes : std::vector<int>()) {
+                    state.ids.push_back(t.first_code + code);
+                }
             }
         }
     }

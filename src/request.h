@@ -64,9 +64,20 @@ struct AceRequest {
     LMSampling music_sampling;
 
     // music codes (CSV, 25 per second). Non empty replaces the language
-    // model altogether and needs the plan the codes were written under, so
-    // re-rendering with other steps or another mode costs no token loop.
+    // model altogether, so re-rendering with other steps or another mode
+    // costs no token loop. The DiT reads the plan they were written under,
+    // or without one the caption, the lyrics and the metas of the request,
+    // the length that of the codes.
     std::string music_tokens;  // ""
+
+    // continuation: the music codes (CSV) of a source song, its latents sent
+    // beside the request. The section [source_start, source_end) in seconds,
+    // rounded down to even frames (source_end -1: the end of the source),
+    // opens the song with its latents locked, and the model writes on from
+    // there under the rest of the request.
+    std::string source_tokens;  // ""
+    float       source_start;   // 0
+    float       source_end;     // -1
 
     // audio output format: "mp3", "wav16", "wav24", "wav32"
     std::string output_format;
@@ -93,7 +104,7 @@ void request_resolve_seed(AceRequest * r);
 
 // the request that renders one track of a batch again without the
 // autoregression: its plan, its score, its music codes and the two seeds it
-// consumed
+// consumed. A continuation renders again whole from its codes, its source left out.
 AceRequest request_replay(const AceRequest &  base,
                           const std::string & plan,
                           const std::string & score,

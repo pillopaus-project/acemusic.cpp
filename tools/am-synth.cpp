@@ -48,6 +48,7 @@ static void print_usage(const char * prog) {
             "  --device <name>        Compute device: CUDA0, Vulkan0, MTL0, CPU...\n"
             "                         (default: best available)\n"
             "  --out <path>           Output audio (default: song.mp3), a batch numbers it\n"
+            "  --source <path>        Latents of the source of a continuation (raw f32, [frames, 128])\n"
             "  --duration <s>         Target length in seconds\n"
             "  --lm-seed <N>          Token sampling seed\n"
             "  --seed <N>             Flow noise seed\n"
@@ -84,6 +85,7 @@ int main(int argc, char ** argv) {
     const char *      score_path   = nullptr;
     const char *      tokens_path  = nullptr;
     const char *      latent_path  = nullptr;
+    const char *      source_path  = nullptr;
     const char *      out_path     = nullptr;
     bool              low_vram     = false;
     AcePipelineParams params;
@@ -129,6 +131,8 @@ int main(int argc, char ** argv) {
             tokens_path = argv[++i];
         } else if (!strcmp(argv[i], "--latent") && !last) {
             latent_path = argv[++i];
+        } else if (!strcmp(argv[i], "--source") && !last) {
+            source_path = argv[++i];
         } else if (!strcmp(argv[i], "--vae-chunk") && !last) {
             params.vae_chunk = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--vae-overlap") && !last) {
@@ -170,11 +174,28 @@ int main(int argc, char ** argv) {
     // before the DiT and the decoder load)
     ModelStore * store = store_create(low_vram ? EVICT_STRICT : EVICT_NEVER);
 
+    // the latents of the source of a continuation: raw f32, 128 per frame
+    std::vector<float> source_latent;
+    if (source_path) {
+        size_t    size = 0;
+        uint8_t * file = audio_io_load_file(source_path, &size);
+        if (!file || size == 0 || size % (128 * sizeof(float)) != 0) {
+            fprintf(stderr, "[Synth] FATAL: %s is not raw f32 latents of 128 per frame\n", source_path);
+            free(file);
+            store_free(store);
+            return 1;
+        }
+        source_latent.resize(size / sizeof(float));
+        memcpy(source_latent.data(), file, size);
+        free(file);
+    }
+    AceSource source = { source_latent.data(), (int) (source_latent.size() / 128) };
+
     AcePipeline pipeline;
     pipeline.store = store;
     std::vector<AceSong> songs;
     if (!pipeline_configure(&pipeline, lm_path, dit_path, decoder_path, params) ||
-        !pipeline_generate(&pipeline, r, &songs)) {
+        !pipeline_generate(&pipeline, r, &songs, nullptr, nullptr, nullptr, source_path ? &source : nullptr)) {
         store_free(store);
         return 1;
     }

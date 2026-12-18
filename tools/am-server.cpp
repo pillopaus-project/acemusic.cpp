@@ -442,6 +442,7 @@ static std::string g_dit_path;
 static std::string g_decoder_path;
 static std::string g_transcriber_path;
 static std::string g_encoder_path;
+static std::string g_tokenizer_path;
 
 static void on_signal(int) {
     active_job_cancel();
@@ -477,6 +478,7 @@ static void handle_props(const httplib::Request &, httplib::Response & res) {
     yyjson_mut_obj_add_strncpy(doc, root, "decoder", g_decoder_path.c_str(), g_decoder_path.size());
     yyjson_mut_obj_add_bool(doc, root, "transcriber", !g_transcriber_path.empty());
     yyjson_mut_obj_add_bool(doc, root, "encoder", !g_encoder_path.empty());
+    yyjson_mut_obj_add_bool(doc, root, "tokenizer", !g_tokenizer_path.empty());
     yyjson_mut_obj_add_int(doc, root, "sample_rate", AUDIO_DECODER_SAMPLE_RATE);
     yyjson_mut_obj_add_int(doc, root, "frame_rate", LM_CODE_RATE);
     yyjson_mut_obj_add_int(doc, root, "context", LM_CONTEXT);
@@ -648,6 +650,27 @@ static void handle_stream(std::shared_ptr<Job> job, size_t track, httplib::Respo
         });
 }
 
+// Tokenize worker: uploaded latents become their music codes, read under the caption and
+// the lyrics, the result {"codes": CSV}
+static void run_tokenize(std::shared_ptr<Job> job,
+                         std::vector<float>   latents,
+                         std::string          caption,
+                         std::string          lyrics) {
+    active_job_set(job);
+    const int T = (int) (latents.size() / VAE_LATENT_CHANNELS);
+    fprintf(stderr, "[Server] Tokenize job %s: %d latent frames\n", job->id.c_str(), T);
+    std::vector<int> codes;
+    bool             ok = pipeline_tokenize(&g_pipeline, latents.data(), T, caption, lyrics, &codes);
+    active_job_set(nullptr);
+    if (!ok) {
+        job->status.store(job->cancel.load() ? JobStatus::CANCELLED : JobStatus::FAILED);
+        return;
+    }
+    job->result_body = json_string("codes", pipeline_format_tokens(codes));
+    job->result_mime = "application/json";
+    job->status.store(JobStatus::DONE);
+}
+
 // Encode worker: the uploaded recording becomes its latents, raw f32
 // [T, 128] time major, the .vae layout
 static void run_vae_encode(std::shared_ptr<Job> job, std::vector<float> planar, int T, int sr) {
@@ -687,13 +710,16 @@ static void run_vae_decode(std::shared_ptr<Job> job, AceRequest request, std::ve
     job->status.store(JobStatus::DONE);
 }
 
-static void run_job(std::shared_ptr<Job> job, AceRequest request) {
+// A continuation carries the latent of its source, empty otherwise
+static void run_job(std::shared_ptr<Job> job, AceRequest request, std::vector<float> source_latent) {
     active_job_set(job);
     fprintf(stderr, "[Server] Job %s: %s\n", job->id.c_str(), request_to_json(&request).c_str());
 
     std::vector<AceSong> songs;
-    AceSink              sink = { job_begin_audio, job_feed_audio, job.get() };
-    bool ok = pipeline_generate(&g_pipeline, request, &songs, &sink, server_cancel_job, (void *) &job->cancel);
+    AceSink              sink   = { job_begin_audio, job_feed_audio, job.get() };
+    AceSource            source = { source_latent.data(), (int) (source_latent.size() / VAE_LATENT_CHANNELS) };
+    bool ok = pipeline_generate(&g_pipeline, request, &songs, &sink, server_cancel_job, (void *) &job->cancel,
+                                source_latent.empty() ? nullptr : &source);
     job_close_audio(job.get());
     active_job_set(nullptr);
     if (!ok) {
@@ -735,6 +761,7 @@ static void print_usage(const char * prog) {
             "                         (default: best available)\n"
             "  --transcriber <gguf>   SheetSage2 GGUF, MERT beside it, enables /transcribe\n"
             "  --encoder <gguf>       VAE encoder GGUF, enables audio to latents on /vae\n"
+            "  --tokenizer <gguf>     LM audio tokenizer GGUF, enables /tokenize\n"
             "  --host <addr>          Listen address (default: 0.0.0.0)\n"
             "  --port <N>             Listen port (default: 8087)\n"
             "  --max-batch <N>        Song batch limit (default: 1)\n"
@@ -777,6 +804,8 @@ int main(int argc, char ** argv) {
             g_transcriber_path = argv[++i];
         } else if (!strcmp(argv[i], "--encoder") && !last) {
             g_encoder_path = argv[++i];
+        } else if (!strcmp(argv[i], "--tokenizer") && !last) {
+            g_tokenizer_path = argv[++i];
         } else if (!strcmp(argv[i], "--host") && !last) {
             host = argv[++i];
         } else if (!strcmp(argv[i], "--port") && !last) {
@@ -821,6 +850,7 @@ int main(int argc, char ** argv) {
     g_pipeline.store            = store_create(g_low_vram ? EVICT_STRICT : EVICT_NEVER);
     g_pipeline.transcriber_path = g_transcriber_path;
     g_pipeline.encoder_path     = g_encoder_path;
+    g_pipeline.tokenizer_path   = g_tokenizer_path;
     if (!pipeline_configure(&g_pipeline, g_lm_path.c_str(), g_dit_path.c_str(), g_decoder_path.c_str(), params)) {
         store_free(g_pipeline.store);
         return 1;
@@ -853,9 +883,38 @@ int main(int argc, char ** argv) {
 
     svr.Get("/logs", handle_logs);
 
+    // POST /synth: the request as the body (JSON), or multipart/form-data with
+    // a "request" part and, for a continuation, a "src_latents" part (raw f32
+    // [T, 128] time major), the latent of the source.
     svr.Post("/synth", [](const httplib::Request & req, httplib::Response & res) {
-        AceRequest request;
-        if (!validate(req.body, res, &request)) {
+        AceRequest         request;
+        std::vector<float> source;
+        const bool         multipart = req.is_multipart_form_data();
+        if (multipart && !req.form.has_file("request")) {
+            res.status = 400;
+            res.set_content(json_string("error", "multipart request part required"), "application/json");
+            return;
+        }
+        if (!validate(multipart ? req.form.get_file("request").content : req.body, res, &request)) {
+            return;
+        }
+        if (multipart && req.form.has_file("src_latents")) {
+            const std::string & file  = req.form.get_file("src_latents").content;
+            const size_t        frame = (size_t) VAE_LATENT_CHANNELS * sizeof(float);
+            if (file.empty() || file.size() % frame != 0 ||
+                file.size() / frame > (size_t) lm_music_budget(LM_DURATION_MAX)) {
+                res.status = 400;
+                res.set_content(json_string("error", "src_latents must be raw f32 [T, 128], at most 600 s"),
+                                "application/json");
+                return;
+            }
+            source.resize(file.size() / sizeof(float));
+            memcpy(source.data(), file.data(), file.size());
+        }
+        if (!request.source_tokens.empty() && source.empty()) {
+            res.status = 400;
+            res.set_content(json_string("error", "a continuation (source_tokens) needs the src_latents of its source"),
+                            "application/json");
             return;
         }
         auto job = job_create();
@@ -865,7 +924,7 @@ int main(int argc, char ** argv) {
                             "application/json");
             return;
         }
-        work_push([job, request] { run_job(job, request); });
+        work_push([job, request, source] { run_job(job, request, source); });
         res.set_content(json_string("id", job->id), "application/json");
     });
 
@@ -891,6 +950,33 @@ int main(int argc, char ** argv) {
             }
             auto job = job_create();
             work_push([job, audio, melody_only] { run_transcribe(job, audio, melody_only); });
+            res.set_content(json_string("id", job->id), "application/json");
+        });
+    }
+
+    // POST /tokenize, multipart/form-data: a "src_latents" part (raw f32 [T, 128]
+    // time major) and optional "caption" and "lyrics" fields. The route is
+    // served when a tokenizer is given.
+    if (!g_tokenizer_path.empty()) {
+        svr.Post("/tokenize", [](const httplib::Request & req, httplib::Response & res) {
+            const bool        has   = req.is_multipart_form_data() && req.form.has_file("src_latents");
+            const std::string file  = has ? req.form.get_file("src_latents").content : std::string();
+            const size_t      frame = (size_t) VAE_LATENT_CHANNELS * sizeof(float);
+            if (file.empty() || file.size() % frame != 0 ||
+                file.size() / frame > (size_t) lm_music_budget(LM_DURATION_MAX)) {
+                res.status = 400;
+                res.set_content(json_string("error",
+                                            "multipart src_latents part required, raw f32 [T, 128], at "
+                                            "most 600 s"),
+                                "application/json");
+                return;
+            }
+            std::vector<float> latents(file.size() / sizeof(float));
+            memcpy(latents.data(), file.data(), file.size());
+            std::string caption = req.form.has_field("caption") ? req.form.get_field("caption") : "";
+            std::string lyrics  = req.form.has_field("lyrics") ? req.form.get_field("lyrics") : "";
+            auto        job     = job_create();
+            work_push([job, latents, caption, lyrics] { run_tokenize(job, latents, caption, lyrics); });
             res.set_content(json_string("id", job->id), "application/json");
         });
     }

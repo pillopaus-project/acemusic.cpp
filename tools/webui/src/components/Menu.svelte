@@ -9,6 +9,8 @@
 		label: string;
 		onSelect: () => void;
 		disabled?: boolean;
+		// why the item is disabled, or what it does
+		title?: string;
 		icon?: Component<{ size?: number }>;
 	}
 </script>
@@ -68,6 +70,7 @@
 					type="button"
 					class="menu-item"
 					disabled={item.disabled}
+					title={item.title}
 					onclick={() => select(item)}
 				>
 					{#if Icon}<Icon size={14} />{/if}

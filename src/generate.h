@@ -17,9 +17,11 @@
 #include "sampling.h"
 #include "timer.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static const char * const LM_STAGE_LABELS[] = { "Plan", "Score", "Music" };  // indexed by LMStage
@@ -115,10 +117,13 @@ static bool lm_decode(LM *                                  lm,
     }
     fprintf(stderr, "[LM] %s prefill: %.0f ms, top_k=%d, songs=%d\n", label, timer.ms(), s.top_k, B);
 
-    std::vector<bool>        active(B);
-    std::vector<std::string> text(B);
-    std::vector<int>         tokens(B);
-    std::vector<LMCandidate> candidates;
+    std::vector<bool>                     active(B);
+    std::vector<std::string>              text(B);
+    std::vector<int>                      tokens(B);
+    // the draws of a step run on one thread per sequence, up to the cores: a sequence
+    // draws from its own logits, history and seed, so the tokens are the same
+    const int                             workers = std::max(1, std::min(B, (int) std::thread::hardware_concurrency()));
+    std::vector<std::vector<LMCandidate>> candidates((size_t) workers);
     for (int i = 0; i < B; i++) {
         LMSequence & q = (*seqs)[i];
         tokens[i]      = starts[i].back();
@@ -133,14 +138,32 @@ static bool lm_decode(LM *                                  lm,
             fprintf(stderr, "[LM] Cancelled at step %d\n", step);
             return false;
         }
+        auto draw = [&](int w) {
+            for (int i = w; i < B; i += workers) {
+                if (active[i]) {
+                    lm_distribution(logits.data() + (size_t) i * rows, t, stage, s, (*seqs)[i].ids, candidates[w]);
+                    tokens[i] = lm_draw(candidates[w], (*seqs)[i].seed, step);
+                }
+            }
+        };
+        if (workers > 1) {
+            std::vector<std::thread> threads;
+            for (int w = 1; w < workers; w++) {
+                threads.emplace_back(draw, w);
+            }
+            draw(0);
+            for (std::thread & th : threads) {
+                th.join();
+            }
+        } else {
+            draw(0);
+        }
         bool pending = false;
         for (int i = 0; i < B; i++) {
             LMSequence & q = (*seqs)[i];
             if (!active[i]) {
                 continue;
             }
-            lm_distribution(logits.data() + (size_t) i * rows, t, stage, s, q.ids, candidates);
-            tokens[i] = lm_draw(candidates, q.seed, step);
             q.ids.push_back(tokens[i]);
             if (stage == LM_STAGE_ABC) {
                 text[i] += bpe_decode(tok, { tokens[i] });

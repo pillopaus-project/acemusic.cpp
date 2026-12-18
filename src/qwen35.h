@@ -62,6 +62,19 @@ struct Qwen35Layer {
     struct ggml_tensor * refiner_key, *refiner_value, *refiner_scale;
 };
 
+// A low-rank adapter of a projection W: W x + B (A x) * scale. A NULL: none.
+struct Qwen35Lora {
+    struct ggml_tensor *A, *B;  // [in, rank], [rank, out]
+    float               scale;
+};
+
+// The adapters of the projections of a layer
+struct Qwen35LayerLora {
+    Qwen35Lora q, k, v, o;      // attention
+    Qwen35Lora qkv, z, out;     // GDN
+    Qwen35Lora gate, up, down;  // MLP
+};
+
 // The cache of one layer visit, n_sets sequences side by side
 struct Qwen35Slot {
     struct ggml_tensor *k, *v;         // attention: F16 [D, max_seq, Nkv, n_sets]
@@ -70,17 +83,19 @@ struct Qwen35Slot {
 
 // How a graph runs its layers
 struct Qwen35Run {
-    int64_t              T, N;       // tokens per sequence, sequences
-    struct ggml_tensor * positions;  // I32 [T*N]
-    struct ggml_tensor * mask;       // F16 [keys, T, 1, N] or NULL
+    int64_t                 T, N;       // tokens per sequence, sequences
+    struct ggml_tensor *    positions;  // I32 [T*N]
+    struct ggml_tensor *    mask;       // F16 [keys, T, 1, N] or NULL
     // without cache
-    struct ggml_tensor * reverse;      // I32 [T], the token order reversed: every second GDN scans backwards
-    int64_t              audio_start;  // first token that reads the refiner rows
+    struct ggml_tensor *    reverse;      // I32 [T], the token order reversed: every second GDN scans backwards
+    int64_t                 audio_start;  // first token that reads the refiner rows
     // with cache
-    struct ggml_cgraph * gf;       // receives the cache writes
-    struct ggml_tensor * kv_rows;  // I64 [T, 1, N]: cache row of each new token
-    int64_t              set0;     // first of the N consecutive cache sets
-    int64_t              n_kv;     // attention window read from the cache
+    struct ggml_cgraph *    gf;       // receives the cache writes
+    struct ggml_tensor *    kv_rows;  // I64 [T, 1, N]: cache row of each new token
+    int64_t                 set0;     // first of the N consecutive cache sets
+    int64_t                 n_kv;     // attention window read from the cache
+    // adapters, one per layer of the tower, or NULL
+    const Qwen35LayerLora * lora;
 };
 
 struct Qwen35Tower {
@@ -247,6 +262,18 @@ static void qwen35_load_tower(Qwen35Tower *       t,
 }
 
 // Graph building
+// W x, plus the adapter of W when there is one
+static struct ggml_tensor * qwen35_linear(struct ggml_context * ctx,
+                                          struct ggml_tensor *  w,
+                                          struct ggml_tensor *  x,
+                                          const Qwen35Lora *    a) {
+    struct ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+    if (!a || !a->A) {
+        return y;
+    }
+    return ggml_add(ctx, y, ggml_scale(ctx, ggml_mul_mat(ctx, a->B, ggml_mul_mat(ctx, a->A, x)), a->scale));
+}
+
 static struct ggml_tensor * qwen35_norm(struct ggml_context * ctx,
                                         struct ggml_tensor *  x,
                                         struct ggml_tensor *  w,
@@ -294,15 +321,16 @@ static struct ggml_tensor * qwen35_attention(struct ggml_context * ctx,
                                              const Qwen35Run &     r,
                                              const Qwen35Slot *    slot,
                                              struct ggml_tensor ** query) {  // rotated q [Nh*D, T*N]
-    const Qwen35Config & c = t.cfg;
-    const int64_t        X = x->ne[1], D = c.head_dim;
+    const Qwen35Config &    c = t.cfg;
+    const Qwen35LayerLora * a = r.lora ? &r.lora[&l - t.layers.data()] : NULL;
+    const int64_t           X = x->ne[1], D = c.head_dim;
     // per head: D query values, then D values of the output gate
-    struct ggml_tensor * qg = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.q, x), 2 * D, c.n_heads, X);
+    struct ggml_tensor * qg = ggml_reshape_3d(ctx, qwen35_linear(ctx, l.q, x, a ? &a->q : NULL), 2 * D, c.n_heads, X);
     struct ggml_tensor * q  = ggml_cont(ctx, ggml_view_3d(ctx, qg, D, c.n_heads, X, qg->nb[1], qg->nb[2], 0));
     struct ggml_tensor * gate =
         ggml_cont(ctx, ggml_view_3d(ctx, qg, D, c.n_heads, X, qg->nb[1], qg->nb[2], D * qg->nb[0]));
-    struct ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.k, x), D, c.n_kv_heads, X);
-    struct ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.v, x), D, c.n_kv_heads, X);
+    struct ggml_tensor * k = ggml_reshape_3d(ctx, qwen35_linear(ctx, l.k, x, a ? &a->k : NULL), D, c.n_kv_heads, X);
+    struct ggml_tensor * v = ggml_reshape_3d(ctx, qwen35_linear(ctx, l.v, x, a ? &a->v : NULL), D, c.n_kv_heads, X);
     q                      = qwen35_norm(ctx, q, l.q_norm, c.rms_norm_eps);
     k                      = qwen35_norm(ctx, k, l.k_norm, c.rms_norm_eps);
     q = ggml_rope_ext(ctx, q, r.positions, NULL, c.rope_dims, GGML_ROPE_TYPE_NEOX, 0, c.rope_theta, 1.0f, 0.0f, 1.0f,
@@ -331,7 +359,7 @@ static struct ggml_tensor * qwen35_attention(struct ggml_context * ctx,
     struct ggml_tensor * attn = qwen35_attend(ctx, t, q, k, v, r.mask, 1.0f / sqrtf((float) D));
     attn                      = ggml_reshape_2d(ctx, attn, D * c.n_heads, X);
     attn                      = ggml_mul(ctx, attn, ggml_sigmoid(ctx, ggml_reshape_2d(ctx, gate, D * c.n_heads, X)));
-    return ggml_mul_mat(ctx, l.o, attn);
+    return qwen35_linear(ctx, l.o, attn, a ? &a->o : NULL);
 }
 
 // Gated delta network: x [H, T*N] -> [H, T*N], causal in the order of the tokens
@@ -342,13 +370,14 @@ static struct ggml_tensor * qwen35_gdn(struct ggml_context * ctx,
                                        const Qwen35Run &     r,
                                        const Qwen35Slot *    slot,
                                        struct ggml_tensor ** query) {  // q after the SiLU [Gh*Gd, T*N]
-    const Qwen35Config & c = t.cfg;
-    const int64_t        X = x->ne[1], D = c.gdn_head_dim, G = c.gdn_heads, taps = l.conv->ne[0];
-    const int64_t        C = l.conv->ne[1];
+    const Qwen35Config &    c = t.cfg;
+    const Qwen35LayerLora * a = r.lora ? &r.lora[&l - t.layers.data()] : NULL;
+    const int64_t           X = x->ne[1], D = c.gdn_head_dim, G = c.gdn_heads, taps = l.conv->ne[0];
+    const int64_t           C = l.conv->ne[1];
 
     // q, k, v channels through the causal depthwise conv and SiLU: [3*G*D, T*N]. The conv
     // reads [taps-1 + T, C, N]: the tail of the previous tokens, zeros without cache.
-    struct ggml_tensor * qkv = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.qkv, x), C, r.T, r.N);
+    struct ggml_tensor * qkv = ggml_reshape_3d(ctx, qwen35_linear(ctx, l.qkv, x, a ? &a->qkv : NULL), C, r.T, r.N);
     qkv                      = ggml_cont(ctx, ggml_permute(ctx, qkv, 1, 0, 2, 3));  // [T, C, N]
     struct ggml_tensor * state;
     if (slot) {
@@ -390,9 +419,9 @@ static struct ggml_tensor * qwen35_gdn(struct ggml_context * ctx,
     struct ggml_tensor * out = ggml_reshape_3d(ctx, ggml_view_2d(ctx, scan, D * G, X, scan->nb[1], 0), D, G, X);
 
     out                    = ggml_mul(ctx, ggml_rms_norm(ctx, out, c.rms_norm_eps), l.gdn_norm);
-    struct ggml_tensor * z = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.z, x), D, G, X);
+    struct ggml_tensor * z = ggml_reshape_3d(ctx, qwen35_linear(ctx, l.z, x, a ? &a->z : NULL), D, G, X);
     out                    = ggml_mul(ctx, out, ggml_silu(ctx, z));
-    return ggml_mul_mat(ctx, l.out, ggml_reshape_2d(ctx, out, D * G, X));
+    return qwen35_linear(ctx, l.out, ggml_reshape_2d(ctx, out, D * G, X), a ? &a->out : NULL);
 }
 
 // The tokens from audio_start on add the refiner rows they attend to with the layer's own
@@ -435,10 +464,12 @@ static struct ggml_tensor * qwen35_layer(struct ggml_context * ctx,
     if (l.refiner_key) {
         h = qwen35_refiner(ctx, t, l, query, h, r);
     }
-    x = ggml_add(ctx, x, h);
-    h = qwen35_norm(ctx, x, l.norm2, c.rms_norm_eps);
-    h = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.gate, h), ggml_mul_mat(ctx, l.up, h));
-    return ggml_add(ctx, x, ggml_mul_mat(ctx, l.down, h));
+    x                         = ggml_add(ctx, x, h);
+    h                         = qwen35_norm(ctx, x, l.norm2, c.rms_norm_eps);
+    const Qwen35LayerLora * a = r.lora ? &r.lora[i] : NULL;
+    h                         = ggml_swiglu_split(ctx, qwen35_linear(ctx, l.gate, h, a ? &a->gate : NULL),
+                                                  qwen35_linear(ctx, l.up, h, a ? &a->up : NULL));
+    return ggml_add(ctx, x, qwen35_linear(ctx, l.down, h, a ? &a->down : NULL));
 }
 
 // One whole sequence through every layer and the final norm, without cache: x [H, S] -> [H, S].

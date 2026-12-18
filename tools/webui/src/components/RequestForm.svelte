@@ -297,8 +297,25 @@
 			req.seed =
 				userSeed != null && userSeed >= 0 ? userSeed : Math.floor(Math.random() * 0x100000000);
 
+			// A source card opens the song with its section: its latents ride
+			// beside the request, the music codes of the form in source_tokens
+			const src = app.srcSongId != null ? app.songs.find((s) => s.id === app.srcSongId) : null;
+			if (src && !src.latents) {
+				toast('The Src audio card has no VAE latents: compute them first');
+				return;
+			}
+			if (src && !req.music_tokens) {
+				toast('Music codes empty: Edit prompt or Tokenize audio on the Src audio card');
+				return;
+			}
+			if (src) {
+				req.source_tokens = req.music_tokens;
+				req.music_tokens = undefined;
+				req.streaming = undefined;
+			}
+
 			const format = app.format;
-			const jobId = await synthSubmit(req, format);
+			const jobId = await synthSubmit(req, format, src?.latents);
 			const job: PendingJob = {
 				id: jobId,
 				name: app.name || 'Untitled',
@@ -319,7 +336,7 @@
 	// asks which take is wanted before it starts. An empty box goes straight
 	// to the pipeline.
 	function askTake() {
-		if (app.request.music_tokens?.trim()) {
+		if (app.request.music_tokens?.trim() && app.srcSongId == null) {
 			takeOpen = true;
 			return;
 		}
@@ -653,7 +670,7 @@
 			<div class="section-title">Music codes</div>
 			<textarea
 				rows="4"
-				placeholder="Comma separated codes, 25 per second. With the plan they were written under, they render without the language model."
+				placeholder="Comma separated codes, 25 per second. They render without the language model, under the plan or else the caption and the lyrics."
 				bind:value={app.request.music_tokens}
 			></textarea>
 		</div>
@@ -718,6 +735,22 @@
 						placeholder={ph(d?.synth_batch_size)}
 						bind:value={app.request.synth_batch_size}
 						title="Renderings of each song, on the same music codes, seeds Seed + index."
+					/></label
+				>
+				<label
+					>Source start <input
+						type="text"
+						placeholder={ph(d?.source_start)}
+						bind:value={app.request.source_start}
+						title="Seconds into the Src audio card where the section opening the song starts. Drag on its waveform to set the section."
+					/></label
+				>
+				<label
+					>Source end <input
+						type="text"
+						placeholder={ph(d?.source_end)}
+						bind:value={app.request.source_end}
+						title="Seconds into the Src audio card where the section ends and the model writes on, -1 its end."
 					/></label
 				>
 				<label

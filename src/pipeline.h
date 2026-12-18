@@ -13,6 +13,7 @@
 // never loads the language model.
 
 #include "audio-resample.h"
+#include "audio-tokenizer.h"
 #include "debug.h"
 #include "model-store.h"
 #include "render.h"
@@ -22,6 +23,7 @@
 #include "timer.h"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -47,12 +49,14 @@ struct AcePipelineParams {
 };
 
 struct AcePipeline {
-    ModelStore *      store = nullptr;   // borrowed, owned by the tool
-    std::string       lm_path;           // the language model GGUF and its tokenizer
-    std::string       dit_path;          // the DiT GGUF, its tokenizer and the language identification
+    ModelStore *      store = nullptr;      // borrowed, owned by the tool
+    std::string       lm_path;              // the language model GGUF and its tokenizer
+    std::string       dit_path;             // the DiT GGUF, its tokenizer and the language identification
     std::string       decoder_path;
-    std::string       transcriber_path;  // the SheetSage2 GGUF, empty without one
-    std::string       encoder_path;      // the VAE encoder GGUF, empty without one
+    std::string       transcriber_path;     // the SheetSage2 GGUF, empty without one
+    std::string       encoder_path;         // the VAE encoder GGUF, empty without one
+    std::string       tokenizer_path;       // the LM audio tokenizer GGUF, empty without one
+    AudioTokenizer *  tokenizer = nullptr;  // loaded on first use beside the language model
     AcePipelineParams params;
     DebugDumper       dumper;
 };
@@ -121,6 +125,7 @@ static bool pipeline_configure(AcePipeline *             p,
     }
     return store_bpe(p->store, lm_path) && store_bpe(p->store, dit_path) && gf_check(decoder_path) &&
            (p->encoder_path.empty() || gf_check(p->encoder_path.c_str())) &&
+           (p->tokenizer_path.empty() || gf_check(p->tokenizer_path.c_str())) &&
            (p->transcriber_path.empty() || ss2_check(p->transcriber_path.c_str()));
 }
 
@@ -238,6 +243,42 @@ static bool pipeline_encode(AcePipeline *        p,
     return true;
 }
 
+// Latents [T, 128] time major to their music codes, read by the language model with the
+// LoRA of the tokenizer. caption and lyrics may be empty. The adapters stay beside the
+// language model, except under a store that keeps one model at a time.
+static bool pipeline_tokenize(AcePipeline *       p,
+                              const float *       latents,
+                              int                 T,
+                              const std::string & caption,
+                              const std::string & lyrics,
+                              std::vector<int> *  codes) {
+    if (p->tokenizer_path.empty()) {
+        fprintf(stderr, "[Pipeline] FATAL: no audio tokenizer configured\n");
+        return false;
+    }
+    LM * lm = require_lm(p);
+    if (!lm) {
+        return false;
+    }
+    ModelHandle handle(p->store, lm);
+    if (!p->tokenizer) {
+        p->tokenizer = new AudioTokenizer();
+        if (!atok_load(p->tokenizer, p->tokenizer_path.c_str())) {
+            delete p->tokenizer;
+            p->tokenizer = nullptr;
+            return false;
+        }
+    }
+    const bool ok = atok_tokenize(p->tokenizer, lm, store_bpe(p->store, p->lm_path.c_str()), latents, T,
+                                  text_strip(caption), text_strip(lyrics), codes);
+    if (store_policy(p->store) == EVICT_STRICT) {
+        atok_free(p->tokenizer);
+        delete p->tokenizer;
+        p->tokenizer = nullptr;
+    }
+    return ok;
+}
+
 // A recording to the ABC score of its lead sheet, or of its melody alone
 static bool pipeline_transcribe(AcePipeline * p,
                                 const float * audio,
@@ -284,8 +325,10 @@ static bool pipeline_validate(const AcePipeline * p, const AceRequest & r, DiTSa
                 PIPELINE_DURATION_MIN, PIPELINE_BPM_MIN, PIPELINE_BPM_MAX);
         return false;
     }
-    if (!r.music_tokens.empty() && r.plan.empty()) {
-        fprintf(stderr, "[Pipeline] FATAL: music codes come with the plan they were written under\n");
+    if (!r.source_tokens.empty() && (!r.music_tokens.empty() || !r.streaming)) {
+        fprintf(stderr,
+                "[Pipeline] FATAL: a continuation (source_tokens) renders in windows (streaming) and has no "
+                "music_tokens\n");
         return false;
     }
     return lm_sampling_valid(r.plan_sampling, "plan") && lm_sampling_valid(r.abc_sampling, "abc") &&
@@ -332,6 +375,46 @@ static bool pipeline_job(const AceRequest & r, LMJob * job) {
         job->keyscale      = job->keyscale.empty() ? keyscale : job->keyscale;
         job->timesignature = job->timesignature.empty() ? timesignature : job->timesignature;
     }
+    return true;
+}
+
+// The source of a continuation: the latent its codes were rendered to, [frames, latent] flat
+struct AceSource {
+    const float * latent;
+    int           frames;
+};
+
+// The section [start, end) of the source a continuation opens with, in frames: the
+// seconds of the request rounded down to even frames, within the codes and the latent of
+// the source. Leaves the codes of the section. False when the source cannot serve.
+static bool pipeline_section(const AceRequest & r,
+                             const AceSource *  source,
+                             std::vector<int> * codes,
+                             int *              start,
+                             int *              end) {
+    if (!pipeline_parse_tokens(r.source_tokens, LM_MUSIC_CODES, codes)) {
+        return false;
+    }
+    if (!source || source->frames < 1) {
+        fprintf(stderr, "[Pipeline] FATAL: a continuation needs the latent of its source\n");
+        return false;
+    }
+    const int n = (int) codes->size() < source->frames ? (int) codes->size() : source->frames;
+    int       a = r.source_start > 0 ? (int) floor(r.source_start * LM_CODE_RATE) : 0;
+    int       b = r.source_end < 0 ? n : (int) floor(r.source_end * LM_CODE_RATE);
+    a           = (a < n ? a : n) / 2 * 2;
+    b           = b < n ? b : n;
+    b           = a + (b > a ? b - a : 0) / 2 * 2;
+    if (b <= a) {
+        fprintf(stderr, "[Pipeline] FATAL: empty source section %.2f s .. %.2f s of a source of %.2f s\n",
+                (double) r.source_start, (double) r.source_end, (double) n / LM_CODE_RATE);
+        return false;
+    }
+    *codes = std::vector<int>(codes->begin() + a, codes->begin() + b);
+    *start = a;
+    *end   = b;
+    fprintf(stderr, "[Pipeline] Continuation: frames %d to %d of the source (%.2f s to %.2f s) open the song\n", a, b,
+            (double) a / LM_CODE_RATE, (double) b / LM_CODE_RATE);
     return true;
 }
 
@@ -497,15 +580,53 @@ static bool pipeline_songs(AcePipeline *         p,
                            const LMStagesWatch & watch,
                            std::vector<LMSong> * songs) {
     if (!r.music_tokens.empty()) {
-        // the plan and the codes are given: the conditions read from the plan, no token loop
-        LMSong      song;
+        // the codes are given, no music stage: the conditions read from the plan, or without
+        // one from the request, the length that of the codes. The values the request gives
+        // stand in the plan as in a generation: a plan that departs from one is cut there and
+        // the language model writes on from the given value, its length that of the codes.
+        LMSong           song;
+        std::vector<int> codes;
+        if (!pipeline_parse_tokens(r.music_tokens, LM_MUSIC_CODES, &codes)) {
+            return false;
+        }
+        LMPlan given;
+        given.bpm           = job.bpm;
+        given.keyscale      = job.keyscale;
+        given.timesignature = job.timesignature;
         std::string forced;
-        if (!lm_close_plan(job, LMPlan(), job.plan, false, &song, &forced) || !song.error.empty()) {
+        if (!job.plan.empty() && lm_plan_force(job.plan, given, &forced)) {
+            LM * lm = require_lm(p);
+            if (!lm) {
+                return false;
+            }
+            ModelHandle          handle(p->store, lm);
+            const BPETokenizer * tok = store_bpe(p->store, p->lm_path.c_str());
+            LMTokens             tokens;
+            LMJob                plan_job = job;
+            plan_job.abc                  = false;
+            plan_job.music                = false;
+            plan_job.duration             = (double) codes.size() / LM_CODE_RATE;
+            plan_job.max_duration         = std::max(job.max_duration, plan_job.duration);
+            std::vector<LMSong> written;
+            if (!lm_tokens_load(tok, &tokens) || !lm_run_stages(lm, tok, tokens, plan_job, 1, &written, watch) ||
+                !written[0].error.empty()) {
+                return false;
+            }
+            song = written[0];
+        } else if (!job.plan.empty() &&
+                   (!lm_close_plan(job, LMPlan(), job.plan, false, &song, &forced) || !song.error.empty())) {
             fprintf(stderr, "[Pipeline] FATAL: the plan of the request cannot be read\n");
             return false;
         }
-        if (!pipeline_parse_tokens(r.music_tokens, LM_MUSIC_CODES, &song.codes)) {
-            return false;
+        song.codes = codes;
+        if (job.plan.empty()) {
+            song.condition = { job.caption,
+                               job.lyrics,
+                               job.bpm,
+                               job.timesignature,
+                               job.keyscale,
+                               "",
+                               (double) song.codes.size() / LM_CODE_RATE };
         }
         song.score = job.score;
         songs->assign((size_t) r.lm_batch_size, song);
@@ -522,7 +643,9 @@ static bool pipeline_songs(AcePipeline *         p,
 }
 
 // Generate API: one request to its tracks, song-major. Returns false on error
-// or cancellation; a song that fails alone is dropped with a log line.
+// or cancellation; a song that fails alone is dropped with a log line. A
+// continuation reads the latent of its source, a song with no code past the
+// section of the source fails.
 //
 // Under a store that keeps every model resident, a request that streams
 // renders each window on a thread of its own while the language model writes
@@ -533,9 +656,10 @@ static bool pipeline_songs(AcePipeline *         p,
 static bool pipeline_generate(AcePipeline *          p,
                               const AceRequest &     r,
                               std::vector<AceSong> * out,
-                              const AceSink *        sink = nullptr,
-                              bool (*cancelled)(void *)   = nullptr,
-                              void * cancel_data          = nullptr) {
+                              const AceSink *        sink   = nullptr,
+                              bool (*cancelled)(void *)     = nullptr,
+                              void *            cancel_data = nullptr,
+                              const AceSource * source      = nullptr) {
     Timer      timer;
     DiTSampler sampler;
     int        steps;
@@ -545,6 +669,14 @@ static bool pipeline_generate(AcePipeline *          p,
     LMJob job;
     if (!pipeline_job(r, &job)) {
         return false;
+    }
+    const bool continued = !r.source_tokens.empty();
+    int        first = 0, cut = 0;  // the section of the source, cut frames long in the song
+    if (continued) {
+        if (!pipeline_section(r, source, &job.codes, &first, &cut)) {
+            return false;
+        }
+        cut -= first;
     }
     const bool     resident = store_policy(p->store) == EVICT_NEVER;
     const bool     live     = r.streaming && r.music_tokens.empty() && resident;
@@ -572,6 +704,12 @@ static bool pipeline_generate(AcePipeline *          p,
     render.dit = dit;
     render.dec = dec;
     render.tok = store_bpe(p->store, p->dit_path.c_str());
+    for (RenderStream & s : render.streams) {
+        if (continued) {
+            const int C = (int) dit->target_w->ne[0];
+            render_source(&s, source->latent + (size_t) first * C, source->frames - first, cut, C);
+        }
+    }
     if (live) {
         PipelineLive l;
         l.render = &render;
@@ -591,6 +729,9 @@ static bool pipeline_generate(AcePipeline *          p,
         }
     }
     for (size_t i = 0; i < songs.size(); i++) {
+        if (songs[i].error.empty() && continued && (int) songs[i].codes.size() <= cut) {
+            songs[i].error = "The language model wrote no music code after the section of the source";
+        }
         if (!songs[i].error.empty()) {
             fprintf(stderr, "[Pipeline] Song %zu dropped: %s\n", i, songs[i].error.c_str());
             continue;

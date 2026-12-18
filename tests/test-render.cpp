@@ -1,11 +1,12 @@
 // test-render.cpp: song rendering parity harness
 //
 // Encodes the conditions of condition.json, then renders the songs listed in
-// cases.txt from the head of codes.bin (raw i32). Writes <label>-latent.bin
-// [frames, 128] and <label>-audio.bin planar [2, samples] as raw f32, for
-// comparison against the torch reference.
+// cases.txt from the head of their codes file (raw i32). Writes
+// <label>-latent.bin [frames, 128] and <label>-audio.bin planar [2, samples]
+// as raw f32, for comparison against the torch reference. A continuation opens
+// with the latent of a song rendered before it, up to its cut.
 //
-// A line of cases.txt: label frames whole(0 or 1) redo seed
+// A line of cases.txt: label frames whole(0 or 1) redo seed codes source(- for none) cut
 
 #include "backend.h"
 #include "render.h"
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -50,9 +52,8 @@ int main(int argc, char ** argv) {
     const std::string dir = argv[3];
 
     yyjson_doc * in = yyjson_read_file((dir + "/condition.json").c_str(), 0, NULL, NULL);
-    FILE *       f  = fopen((dir + "/codes.bin").c_str(), "rb");
-    if (!in || !f) {
-        fprintf(stderr, "[Test-Render] cannot read condition.json or codes.bin in %s\n", dir.c_str());
+    if (!in) {
+        fprintf(stderr, "[Test-Render] cannot read condition.json in %s\n", dir.c_str());
         return 1;
     }
     yyjson_val * o         = yyjson_doc_get_root(in);
@@ -64,14 +65,9 @@ int main(int argc, char ** argv) {
                                field(o, "language"),
                                yyjson_get_num(yyjson_obj_get(o, "duration")) };
     yyjson_doc_free(in);
-    fseek(f, 0, SEEK_END);
-    std::vector<int32_t> codes((size_t) ftell(f) / sizeof(int32_t));
-    fseek(f, 0, SEEK_SET);
-    bool read = fread(codes.data(), sizeof(int32_t), codes.size(), f) == codes.size();
-    fclose(f);
 
     BPETokenizer tok;
-    if (!read || !load_bpe_from_gguf(&tok, argv[1])) {
+    if (!load_bpe_from_gguf(&tok, argv[1])) {
         return 1;
     }
     DiT          dit = {};
@@ -83,16 +79,36 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    RenderConditions   conditions;
-    bool               ok    = render_conditions(&dit, &tok, condition, &conditions);
-    FILE *             cases = fopen((dir + "/cases.txt").c_str(), "r");
-    char               label[64];
-    int                frames, whole, redo;
-    unsigned long long seed;
-    while (ok && cases && fscanf(cases, "%63s %d %d %d %llu", label, &frames, &whole, &redo, &seed) == 5) {
-        RenderParams params = { seed, 15, DIT_SAMPLER_AB3, redo };
-        RenderStream song;
-        ok = frames <= (int) codes.size();
+    RenderConditions                          conditions;
+    std::map<std::string, std::vector<float>> latents;
+    bool                                      ok    = render_conditions(&dit, &tok, condition, &conditions);
+    FILE *                                    cases = fopen((dir + "/cases.txt").c_str(), "r");
+    char                                      label[64], codes_file[64], source[64];
+    int                                       frames, whole, redo, cut;
+    unsigned long long                        seed;
+    while (ok && cases &&
+           fscanf(cases, "%63s %d %d %d %llu %63s %63s %d", label, &frames, &whole, &redo, &seed, codes_file, source,
+                  &cut) == 8) {
+        RenderParams         params = { seed, 15, DIT_SAMPLER_AB3, redo };
+        RenderStream         song;
+        std::vector<int32_t> codes;
+        FILE *               f = fopen((dir + "/" + codes_file).c_str(), "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            codes.resize((size_t) ftell(f) / sizeof(int32_t));
+            fseek(f, 0, SEEK_SET);
+            ok = fread(codes.data(), sizeof(int32_t), codes.size(), f) == codes.size();
+            fclose(f);
+        }
+        ok = ok && frames <= (int) codes.size();
+        if (ok && strcmp(source, "-")) {
+            const std::vector<float> & src = latents[source];
+            const int                  C   = (int) dit.target_w->ne[0];
+            ok                             = cut <= (int) src.size() / C;
+            if (ok) {
+                render_source(&song, src.data(), (int) src.size() / C, cut, C);
+            }
+        }
         if (whole) {
             ok = ok && render_whole(&dit, conditions, codes.data(), frames, params, &song);
         }
@@ -107,6 +123,7 @@ int main(int argc, char ** argv) {
         audio.insert(audio.end(), song.audio[1].begin(), song.audio[1].end());
         ok = ok && write_file(dir + "/" + label + "-latent.bin", song.latent) &&
              write_file(dir + "/" + label + "-audio.bin", audio);
+        latents[label] = song.latent;
     }
     if (cases) {
         fclose(cases);

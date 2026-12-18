@@ -3,6 +3,7 @@
 # Usage: ./checkpoints.sh
 #   default: the audio decoder, the DiT and the language model of ACE-Music-V1-Flash
 #            + the VAE encoder of romananderson/ACE-Music-V1-Flash-utils (audio to latents)
+#            + the LM audio tokenizer of HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer (latents to codes)
 #            + SheetSage2 and its MERT-v2-FullSong base model (audio to score),
 #            both gated: accept their terms on HuggingFace and hf auth login first
 
@@ -52,6 +53,9 @@ dl_folder "ACE-Music-V1-Flash" "ACE-Music/ACE-Music-V1-Flash" "dit"
 dl_folder "ACE-Music-V1-Flash" "ACE-Music/ACE-Music-V1-Flash" "lm"
 dl_file "ACE-Music-V1-Flash/encoder" "romananderson/ACE-Music-V1-Flash-utils" "ace_spec_encoder_v2.safetensors"
 dl_file "ACE-Music-V1-Flash/encoder" "romananderson/ACE-Music-V1-Flash-utils" "ace_spec_encoder_v2.py"
+for f in flash-audiotok-lm-lora.safetensors flash-audiotok-lm-projector.safetensors flash_tokenize.py; do
+    dl_file "ACE-Music-V1-Flash/tokenizer" "HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer" "$f"
+done
 dl_repo "SheetSage2" "m-a-p/SheetSage2"
 dl_repo "MERT-v2-FullSong" "m-a-p/MERT-v2-FullSong"
 

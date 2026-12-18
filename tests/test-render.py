@@ -12,7 +12,9 @@ one; one renders whole, over an odd number of frames. The audio of the whole
 song is compared to the reference decode of the latent the harness rendered,
 which measures the decoder alone. The audio of the windows is compared to the
 audio of the reference pipeline, decoded from its own latents, within a wider
-bound.
+bound. A retake forks the song in windows at a cut with the Timeline of the
+reference, other codes past the cut and another seed: its latent keeps the
+source up to the cut, and its audio is the source then the new windows.
 Run from the tests/ directory.
 
 Usage:
@@ -38,6 +40,8 @@ MODELS = "../models/ACE-Music-V1-Flash"
 TMP = "tmp"
 MUSIC_CODES = 32768
 SEED = 1311768467294899695
+# the retake: the song it forks, the frame it cuts at, its frames, its seed
+RETAKE = ("render-retake", "render-windows", 600, 1300, 2862933555777941757)
 REDO = 16
 STEPS = 15
 # label, frames, whole
@@ -92,10 +96,27 @@ def main():
     torch.manual_seed(42)
     codes = torch.randint(0, MUSIC_CODES, (max(frames for _, frames, _ in CASES),))
 
-    def generate(window_codes, reference, redo, full):
-        latent, _ = dit.generate(window_codes, REQUEST, torch.as_tensor(reference), seed=SEED, redo=redo, steps=STEPS,
+    def generate(window_codes, reference, redo, full, seed=SEED):
+        latent, _ = dit.generate(window_codes, REQUEST, torch.as_tensor(reference), seed=seed, redo=redo, steps=STEPS,
                                  sampler="ab3", full_context=full)
         return latent.float()
+
+    def windows(timeline, window_codes, frames, seed):
+        """The windows of pipeline.render_ready for a song whose codes are all there"""
+        pieces = []
+        while (window := timeline.next_window(frames, True)) is not None:
+            latent = generate(window_codes[window.start : window.end], timeline.reference(window), window.redo, False,
+                              seed)
+            start = timeline.committed - window.start * 1920
+            pcm = decoder.decode(latent, start_sample=start).numpy()
+            pieces.append(timeline.accept(window, latent.numpy(), pcm, pcm_start=start, codec_tail=0)[1])
+        pieces.append(timeline.finish()[1])
+        return pieces
+
+    # the codes of the retake: those of the source up to the cut, others after
+    label, source, cut, retake_frames, retake_seed = RETAKE
+    torch.manual_seed(43)
+    retake_codes = torch.cat((codes[:cut], torch.randint(0, MUSIC_CODES, (retake_frames - cut,))))
 
     rendered = {}
     with torch.inference_mode():
@@ -113,16 +134,14 @@ def main():
                 latent = generate(codes[:frames], np.empty((0, 128), np.float32), 0, True)
                 rendered[label] = latent.numpy(), decoder.decode(latent).numpy()
                 continue
-            # the windows of pipeline.render_ready for a song whose codes are all there
             timeline = Timeline(REDO, fixed_window=True)
-            pieces = []
-            while (window := timeline.next_window(frames, True)) is not None:
-                latent = generate(codes[window.start : window.end], timeline.reference(window), window.redo, False)
-                start = timeline.committed - window.start * 1920
-                pcm = decoder.decode(latent, start_sample=start).numpy()
-                pieces.append(timeline.accept(window, latent.numpy(), pcm, pcm_start=start, codec_tail=0)[1])
-            pieces.append(timeline.finish()[1])
+            pieces = windows(timeline, codes, frames, SEED)
             rendered[label] = timeline.latent, np.concatenate(pieces)
+            if label == source:
+                # Session.fork: the branch keeps the audio of the source up to the cut
+                branch = timeline.fork(cut, rendered[label][1])
+                pieces = windows(branch, retake_codes, retake_frames, retake_seed)
+                rendered[RETAKE[0]] = branch.latent, np.concatenate([rendered[label][1][: cut * 1920]] + pieces)
 
     condition = {"caption": REQUEST["caption"], "lyrics": REQUEST["lyrics"], "bpm": str(REQUEST["bpm"]),
                  "timesignature": REQUEST["timesignature"], "keyscale": REQUEST["keyscale"], "language": "",
@@ -131,12 +150,14 @@ def main():
         json.dump(condition, f)
     with open(TMP + "/cases.txt", "w") as f:
         for label, frames, whole in CASES:
-            f.write("%s %d %d %d %d\n" % (label, frames, whole, REDO, SEED))
+            f.write("%s %d %d %d %d codes.bin - 0\n" % (label, frames, whole, REDO, SEED))
+        f.write("%s %d 0 %d %d retake-codes.bin %s %d\n" % (RETAKE[0], retake_frames, REDO, retake_seed, source, cut))
     codes.numpy().astype("int32").tofile(TMP + "/codes.bin")
+    retake_codes.numpy().astype("int32").tofile(TMP + "/retake-codes.bin")
     subprocess.run([BIN] + DEVICE + [MODELS + "-dit-BF16.gguf", MODELS + "-decoder-F32.gguf", TMP], check=True)
 
     ok = True
-    for label, frames, whole in CASES:
+    for label, frames, whole in CASES + [(RETAKE[0], retake_frames, False)]:
         latent, audio = rendered[label]
         ok = report(label + "-latent", latent, np.fromfile("%s/%s-latent.bin" % (TMP, label), dtype="float32")) and ok
         # audio planar [2, samples]
@@ -149,6 +170,11 @@ def main():
             ok = report(label + "-audio", audio.T, got) and ok
             continue
         ok = report(label + "-audio", audio.T, got, MAX_REL_CHAINED) and ok
+        if label == RETAKE[0]:
+            # the seam of a retake: the decoded source past the cut fades into its first window
+            seams = np.arange(cut * SAMPLES_PER_FRAME, (cut + CONTEXT) * SAMPLES_PER_FRAME)
+            ok = report(label + "-seam", audio.T[:, seams], got[:, seams], MAX_REL_CHAINED) and ok
+            continue
         # the frames every window after the first generates again, where a seam shows most
         seams = np.concatenate([np.arange((end - REDO) * SAMPLES_PER_FRAME, end * SAMPLES_PER_FRAME)
                                 for end in range(CONTEXT + HOP, frames, HOP)])

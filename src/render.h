@@ -14,6 +14,12 @@
 // with the latent it was rendered with. A window renders as soon as its
 // codes exist, so a song can render while the language model still writes
 // it: a RenderStream holds what is rendered and the audio that is final.
+//
+// A continuation opens a song with a section of the latent of a source, as
+// the release forks a song at a cut: its first window locks every frame it
+// shares with the section, the audio of the section is the decode of the
+// source, and the decode of the source past the section fades into the first
+// window.
 #pragma once
 
 #include "audio-decoder.h"
@@ -43,7 +49,8 @@ struct RenderParams {
 // A window whose latent is rendered and whose audio is not decoded yet
 struct RenderWindow {
     int                start, end;  // frames
-    bool               last;        // no window follows
+    int                stable;      // frames whose audio the window makes final, unless last
+    bool               last;        // no window follows: its audio is final to its end
     std::vector<float> latent;      // [end - start, latent] flat
 };
 
@@ -54,6 +61,8 @@ struct RenderStream {
     std::deque<RenderWindow> waiting;                       // windows to decode, in order
     std::vector<float>       audio[AUDIO_DECODER_SIDES];    // the samples that are final
     std::vector<float>       pending[AUDIO_DECODER_SIDES];  // decoded samples the next window fades into
+    bool                     locked = false;                // the next window locks every frame it shares
+    RenderWindow             source;                        // of a continuation, decoded before its first window
 };
 
 // The two text conditions of a song, encoded
@@ -79,6 +88,17 @@ static bool render_conditions(DiT * dit, const BPETokenizer * tok, const DiTCond
     return true;
 }
 
+// Source API: a song opens with the first `cut` frames of a source latent [T, C] flat, the
+// section of the source. The source up to `cut` + RENDER_CONTEXT frames waits to decode
+// before the first window.
+static void render_source(RenderStream * s, const float * latent, int T, int cut, int C) {
+    const int end = cut + RENDER_CONTEXT < T ? cut + RENDER_CONTEXT : T;
+    s->frames     = cut;
+    s->latent.assign(latent, latent + (size_t) cut * C);
+    s->source = { 0, end, cut, false, std::vector<float>(latent, latent + (size_t) end * C) };
+    s->locked = true;
+}
+
 // Whether the next window of a song can render: `available` of its codes exist, closed
 // when no more will come.
 static bool render_window_due(const RenderStream & s, int available, bool closed) {
@@ -102,13 +122,19 @@ static bool render_window(DiT *                    dit,
     const int    start   = s->frames - overlap;
     const int    target  = start + RENDER_CONTEXT + RENDER_HOP;
     const int    end     = target < available ? target : available;
-    const int    redo    = overlap < p.redo ? overlap : p.redo;
-    RenderWindow window  = { start, end, closed && end == available, {} };
+    const int    redo    = s->locked ? 0 : overlap < p.redo ? overlap : p.redo;
+    RenderWindow window  = {
+        start, end, end > RENDER_CONTEXT ? end - RENDER_CONTEXT : 0, closed && end == available, {}
+    };
     window.latent.resize((size_t) (end - start) * C);
     if (!dit_generate(dit, c.prompt.data(), c.P, c.lyric.data(), c.L, codes + start, end - start,
                       s->latent.data() + (size_t) start * C, overlap, redo, p.seed, p.steps, p.sampler, false,
                       window.latent.data())) {
         return false;
+    }
+    if (s->locked) {
+        s->waiting.push_back(std::move(s->source));
+        s->locked = false;
     }
     s->frames = end;
     s->latent.resize((size_t) end * C);
@@ -147,7 +173,7 @@ static bool render_whole(DiT *                    dit,
         return false;
     }
     s->frames = n;
-    s->waiting.push_back({ 0, n, true, s->latent });
+    s->waiting.push_back({ 0, n, n, true, s->latent });
     fprintf(stderr, "[Render] Song: %d frames whole, %.0f ms\n", n, timer.ms());
     return true;
 }
@@ -171,7 +197,7 @@ static bool render_audio(AudioDecoder * dec, RenderStream * s) {
 
     // the audio of the window from the first sample that is not final yet
     const size_t offset = committed - (size_t) start * spl;
-    const size_t stable = (size_t) (last ? end : (end > RENDER_CONTEXT ? end - RENDER_CONTEXT : 0)) * spl;
+    const size_t stable = (size_t) (last ? end : window.stable) * spl;
     const size_t count  = stable > committed ? stable - committed : 0;
     for (int side = 0; side < AUDIO_DECODER_SIDES; side++) {
         float *              continuation  = pcm.data() + (size_t) side * samples + offset;

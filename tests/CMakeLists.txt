@@ -6,6 +6,11 @@ link_ggml_backends(test-decoder)
 add_executable(test-encoder test-encoder.cpp)
 link_ggml_backends(test-encoder)
 
+# test-tokenizer: LM audio tokenizer parity harness against the torch reference.
+add_executable(test-tokenizer test-tokenizer.cpp)
+target_link_libraries(test-tokenizer PRIVATE yyjson)
+link_ggml_backends(test-tokenizer)
+
 # test-dit: DiT text encoders and backbone parity harness against the torch reference.
 add_executable(test-dit test-dit.cpp)
 target_link_libraries(test-dit PRIVATE yyjson)
